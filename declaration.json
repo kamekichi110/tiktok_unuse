@@ -1,0 +1,13 @@
+{
+  "declaration": "ai-training-prohibited",
+  "version": 1,
+  "url": "https://pages.ykr3.net/tiktok_unuse.html",
+  "applies_to": "any video, image, or audio data linking to this page, including via QR code",
+  "prohibited_uses": ["ai-training", "machine-learning-training", "model-testing", "model-improvement", "dataset-inclusion"],
+  "reason": "Content may include third-party materials; the uploader has no authority to grant AI-training licenses for them.",
+  "related_terms": [
+    "https://www.pixiv.net/en/users/4920496/illustrations",
+    "https://touhou-project.news/guideline/",
+    "https://www.tiktok.com/legal/page/row/terms-of-service/ja"
+  ]
+}

@@ -1,0 +1,20 @@
+AI TRAINING PROHIBITED / AI学習利用禁止
+
+Do not use any video, image, or audio data that links to this page
+(including via QR code) for AI training, including machine learning
+model training, testing, improvement, or dataset inclusion.
+
+このページへのリンク（QRコード等）を含む動画・画像・音声について、
+そのデータをAI学習（機械学習モデルのトレーニング、テスト、改善、
+データセットへの収録を含む）に利用することを禁止します。
+
+Reason: The content may include third-party materials (standing-picture
+assets, music, fonts). The uploader has no authority to grant
+AI-training licenses for those materials.
+
+Related terms:
+- Haruka-style standing pictures (dairi): https://www.pixiv.net/en/users/4920496/illustrations
+- Touhou Project derivative works guideline: https://touhou-project.news/guideline/
+- TikTok Terms of Service (effective 2027-01-14, section 4.8): https://www.tiktok.com/legal/page/row/terms-of-service/ja
+
+Declaration page: https://pages.ykr3.net/tiktok_unuse.html

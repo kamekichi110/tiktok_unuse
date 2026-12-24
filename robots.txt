@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /tiktok_unuse.html
+Allow: /tiktok_unuse.txt
+Allow: /declaration.json
