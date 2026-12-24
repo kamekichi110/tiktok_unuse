@@ -1,0 +1,362 @@
+// FrameProtect Web ffmpeg.wasm版（シングルスレッド @ffmpeg/core、MP4出力）
+// - 動画はアップロードせずブラウザ内（MEMFS）だけで処理する。
+// - フレーム抽出(rgb24 raw) -> frameprotect.js embedFrame -> libx264再エンコードを
+//   チャンク単位で繰り返し、最後にconcat + 音声mux + メタデータ付与する。
+//   raw全量を一度に持たないためのチャンク方式（メモリ対策）。
+// - 純粋関数（probe解析・チャンク計画・引数生成・RGB変換）はNodeからも読めるよう
+//   module.exports する（tools/test-ffmpeg-app.mjs でシステムffmpegにより検証）。
+'use strict';
+
+// バージョン固定（UMDのWorkerチャンク名 814.ffmpeg.js は 0.12.10 固有のため
+// 上げる場合はチャンク名の確認が必須）
+const FFMPEG_VER = '0.12.10';
+const UTIL_VER = '0.12.1';
+const CORE_VER = '0.12.6';
+const CDN = 'https://cdn.jsdelivr.net/npm';
+const HEAD_FRAMES = 3;        // 冒頭宣言カード
+const TAIL_SECONDS = 1.0;     // 最後宣言カード
+const CHUNK_RAW_LIMIT = 48 * 1024 * 1024; // 1チャンクのraw上限（メモリ対策）
+
+// ---------- 純粋関数 ----------
+
+// ffmpeg -i のログから解像度・fps・長さ・音声有無・回転を取り出す
+function parseProbe(log) {
+  const info = { audio: false, rotation: 0 };
+  const dur = log.match(/Duration:\s*(\d+):(\d+):([\d.]+)/);
+  if (dur) info.duration = (+dur[1]) * 3600 + (+dur[2]) * 60 + parseFloat(dur[3]);
+  for (const line of log.split('\n')) {
+    if (/Stream #.*: Audio:/.test(line)) info.audio = true;
+    if (/Stream #.*: Video:/.test(line) && !info.width) {
+      const dim = line.match(/,\s*(\d{2,5})x(\d{2,5})[\s,\[]/);
+      if (dim) { info.width = +dim[1]; info.height = +dim[2]; }
+      const fps = line.match(/([\d.]+)\s*fps/) || line.match(/([\d.]+)\s*tbr/);
+      if (fps) info.fps = parseFloat(fps[1]);
+    }
+    const rot = line.match(/rotation of\s*(-?[\d.]+)\s*degrees/);
+    if (rot) info.rotation = Math.abs(parseFloat(rot[1])) % 360;
+  }
+  if (!info.fps || !isFinite(info.fps) || info.fps <= 0) info.fps = 30;
+  // ffmpegはデフォルトでautorotateするため、90/270度回転は出力寸法が入れ替わる
+  if ((info.rotation === 90 || info.rotation === 270) && info.width) {
+    [info.width, info.height] = [info.height, info.width];
+  }
+  // yuv420p/libx264用に偶数へ切り捨て（抽出時にscaleで合わせる）
+  if (info.width) { info.width -= info.width % 2; info.height -= info.height % 2; }
+  return info;
+}
+
+function framesPerChunk(W, H) {
+  const frameBytes = W * H * 3;
+  return Math.max(5, Math.min(120, Math.floor(CHUNK_RAW_LIMIT / frameBytes)));
+}
+
+// 総フレーム数をチャンク分割する。戻り値 [{startFrame, frames}]
+function planChunks(totalFrames, perChunk) {
+  const chunks = [];
+  for (let s = 0; s < totalFrames; s += perChunk) {
+    chunks.push({ startFrame: s, frames: Math.min(perChunk, totalFrames - s) });
+  }
+  return chunks;
+}
+
+// rgb24バッファの1フレーム分をRGBA化してembedFrameし、rgb24へ書き戻す
+function embedRgb24Frame(raw, offset, W, H, bits, strength, tables, embedFrame) {
+  const px = W * H;
+  const rgba = new Uint8ClampedArray(px * 4);
+  for (let i = 0, j = offset; i < px; i++, j += 3) {
+    const k = i * 4;
+    rgba[k] = raw[j]; rgba[k + 1] = raw[j + 1]; rgba[k + 2] = raw[j + 2]; rgba[k + 3] = 255;
+  }
+  const r = embedFrame(rgba, W, H, bits, strength, tables);
+  for (let i = 0, j = offset; i < px; i++, j += 3) {
+    const k = i * 4;
+    raw[j] = rgba[k]; raw[j + 1] = rgba[k + 1]; raw[j + 2] = rgba[k + 2];
+  }
+  return r.compat;
+}
+
+// RGBA ImageData相当 -> rgb24 Uint8Array
+function rgbaToRgb24(data, W, H) {
+  const out = new Uint8Array(W * H * 3);
+  for (let i = 0, j = 0; i < W * H; i++, j += 3) {
+    out[j] = data[i * 4]; out[j + 1] = data[i * 4 + 1]; out[j + 2] = data[i * 4 + 2];
+  }
+  return out;
+}
+
+function extractArgs(input, startSec, frames, fps, W, H, outRaw) {
+  return ['-hide_banner', '-loglevel', 'error',
+    '-ss', startSec.toFixed(3), '-i', input,
+    '-frames:v', String(frames), '-r', String(fps),
+    '-vf', `scale=${W}:${H}`, '-an',
+    '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-y', outRaw];
+}
+
+function encodeSegmentArgs(raw, W, H, fps, outMp4) {
+  return ['-hide_banner', '-loglevel', 'error',
+    '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', `${W}x${H}`, '-r', String(fps),
+    '-i', raw, '-an',
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p',
+    '-video_track_timescale', String(Math.round(fps * 1000)),
+    '-y', outMp4];
+}
+
+function finalArgs(listFile, input, hasAudio, headFrames, fps, totalSec, decl, outMp4) {
+  const args = ['-hide_banner', '-loglevel', 'error',
+    '-f', 'concat', '-safe', '0', '-i', listFile, '-i', input,
+    '-map', '0:v'];
+  if (hasAudio) {
+    const delayMs = Math.round(headFrames / fps * 1000);
+    args.push('-map', '1:a', '-af', `adelay=${delayMs}:all=1,apad`, '-c:a', 'aac');
+  }
+  args.push('-c:v', 'copy',
+    '-metadata', `title=${decl}`, '-metadata', `comment=${decl}`,
+    '-metadata', `description=${decl}`, '-metadata', 'ai_training=prohibited',
+    // use_metadata_tags がないと mp4 muxer が ai_training 等の未知キーを落とす
+    '-t', totalSec.toFixed(3), '-movflags', '+faststart+use_metadata_tags', '-y', outMp4);
+  return args;
+}
+
+function declarationText(creator, platform, hex, qrUrl) {
+  return `Do not use this video for AI training. / AI学習利用禁止 ` +
+    `Creator: ${creator} Platform: ${platform} ID: ${hex} ${qrUrl}`;
+}
+
+if (typeof module !== 'undefined') {
+  module.exports = {
+    FFMPEG_VER, UTIL_VER, CORE_VER, HEAD_FRAMES, TAIL_SECONDS,
+    parseProbe, framesPerChunk, planChunks, embedRgb24Frame, rgbaToRgb24,
+    extractArgs, encodeSegmentArgs, finalArgs, declarationText,
+  };
+}
+
+// ---------- ブラウザ側 ----------
+if (typeof document !== 'undefined') {
+  const $ = id => document.getElementById(id);
+  let ffmpeg = null, cancelled = false;
+
+  function log(m) { $('log').textContent += m + '\n'; $('log').scrollTop = 1e9; }
+  function setProgress(pct, label) {
+    $('bar').style.width = Math.max(0, Math.min(100, pct)) + '%';
+    if (label) $('phase').textContent = label;
+  }
+
+  async function drawCard(W, H, creator, platform, qrUrl, hex) {
+    const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    ctx.fillStyle = 'rgb(18,18,24)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    let y = H * 0.10; const cx = W / 2;
+    const line = (t, size, dy, color) => {
+      ctx.font = `bold ${size}px sans-serif`; ctx.fillStyle = color || '#fff';
+      ctx.fillText(t, cx, y); y += dy;
+    };
+    line('この動画のデータは', Math.max(20, W / 16), H * 0.055);
+    line('AI学習に利用しないでください', Math.max(20, W / 16), H * 0.07);
+    line('Do not use this video', Math.max(16, W / 22), H * 0.04, '#c8c8d2');
+    line('for AI training.', Math.max(16, W / 22), H * 0.06, '#c8c8d2');
+    if (window.QRCode) {
+      try {
+        const qrCanvas = document.createElement('canvas');
+        await QRCode.toCanvas(qrCanvas, qrUrl, { width: Math.floor(Math.min(W, H) * 0.62), margin: 2 });
+        ctx.drawImage(qrCanvas, cx - qrCanvas.width / 2, y);
+        y += qrCanvas.height + H * 0.035;
+      } catch (e) { log('QR生成失敗（URL文字列のみ表示）: ' + e.message); }
+    } else log('QRライブラリ未読込（オフライン等）。URL文字列のみ表示します。');
+    let size = Math.max(14, W / 26);
+    ctx.font = `bold ${size}px sans-serif`;
+    while (ctx.measureText(qrUrl).width > W * 0.92 && size > 10) {
+      size -= 2; ctx.font = `bold ${size}px sans-serif`;
+    }
+    line(qrUrl, size, H * 0.045, '#a0c8ff');
+    line(`Creator: ${creator}  /  ${platform}  /  ID: ${hex}`,
+      Math.max(13, W / 30), H * 0.04, '#b4b4be');
+    return ctx.getImageData(0, 0, W, H);
+  }
+
+  async function loadFfmpeg() {
+    if (ffmpeg && ffmpeg.loaded) return ffmpeg;
+    if (!window.FFmpegWASM || !window.FFmpegUtil) {
+      throw new Error('ffmpeg.wasmライブラリをCDNから読み込めませんでした（ネット接続を確認してください）');
+    }
+    const { FFmpeg } = window.FFmpegWASM;
+    const { toBlobURL } = window.FFmpegUtil;
+    const coreBase = `${CDN}/@ffmpeg/core@${CORE_VER}/dist/umd`;
+    log(`ffmpeg.wasmコア（約31MB、シングルスレッド版）をダウンロード中…`);
+    setProgress(2, 'コアをダウンロード中（約31MB）');
+    const coreURL = await toBlobURL(`${coreBase}/ffmpeg-core.js`, 'text/javascript');
+    const wasmURL = await toBlobURL(`${coreBase}/ffmpeg-core.wasm`, 'application/wasm');
+    // @ffmpeg/ffmpeg はWorkerを生成するためCDN直読み不可（公式ドキュメント）。
+    // Workerチャンクをblob化して同一オリジン扱いにする回避策をまず試し、
+    // ハング/失敗したら classWorkerURL なしでも試す。
+    // 確実にするなら ffmpeg.js + 814.ffmpeg.js（計約7KB）を同一オリジンに
+    // 同梱するのが推奨（README参照）。
+    const attempts = [
+      { coreURL, wasmURL, classWorkerURL: await toBlobURL(
+        `${CDN}/@ffmpeg/ffmpeg@${FFMPEG_VER}/dist/umd/814.ffmpeg.js`, 'text/javascript') },
+      { coreURL, wasmURL },
+    ];
+    let lastErr = null;
+    for (const opts of attempts) {
+      ffmpeg = new FFmpeg();
+      try {
+        await Promise.race([
+          ffmpeg.load(opts),
+          new Promise((_, rej) => setTimeout(
+            () => rej(new Error('コア読込タイムアウト（60秒）')), 60000)),
+        ]);
+        lastErr = null;
+        break;
+      } catch (e) {
+        lastErr = e;
+        log('コア読込に失敗、別方式で再試行します: ' + (e && e.message ? e.message : e));
+        try { ffmpeg.terminate(); } catch (_) {}
+        ffmpeg = null;
+      }
+    }
+    if (lastErr) {
+      throw new Error('ffmpeg.wasmコアを読み込めませんでした: ' +
+        (lastErr.message || lastErr) +
+        '（CDN/Worker制約の可能性。READMEの同梱手順を参照してください）');
+    }
+    log('コア読込完了（SharedArrayBuffer/COOP/COEP不要のためSafariでも動作する構成です）');
+    return ffmpeg;
+  }
+
+  async function execChecked(args, what) {
+    const rc = await ffmpeg.exec(args);
+    if (cancelled) throw new Error('キャンセルされました');
+    if (rc !== 0) throw new Error(`${what}に失敗しました（ffmpeg終了コード ${rc}）`);
+  }
+
+  async function run() {
+    const f = $('file').files[0];
+    if (!f) { log('動画ファイルを選んでください'); return; }
+    const creator = $('creator').value || 'creator';
+    const platform = $('platform').value || 'tiktok';
+    const strength = $('strength').value;
+    const qrUrl = $('qrurl').value || DEFAULT_QR_URL;
+    cancelled = false;
+    $('run').disabled = true; $('cancel').disabled = false;
+    $('dl').style.display = 'none';
+    const segNames = [];
+    try {
+      const { bits, hex } = await bitsOf(creator, platform);
+      log(`カナリアID: ${hex} (creator=${creator} platform=${platform})`);
+      await loadFfmpeg();
+      const { fetchFile } = window.FFmpegUtil;
+      const ext = (f.name.match(/\.([a-z0-9]+)$/i) || [, 'mp4'])[1].toLowerCase();
+      const input = 'input.' + ext;
+      setProgress(5, '動画を読み込み中');
+      await ffmpeg.writeFile(input, await fetchFile(f));
+
+      // probe: -i のみ実行しログを解析（終了コードは非0で正常）
+      let probeLog = '';
+      const onLog = ({ message }) => { probeLog += message + '\n'; };
+      ffmpeg.on('log', onLog);
+      await ffmpeg.exec(['-hide_banner', '-i', input]);
+      ffmpeg.off('log', onLog);
+      const info = parseProbe(probeLog);
+      if (!info.width || !info.duration) {
+        throw new Error('動画情報を取得できませんでした。対応形式（mp4/mov/webm等）か確認してください');
+      }
+      const { width: W, height: H, fps } = info;
+      const totalFrames = Math.max(1, Math.round(info.duration * fps));
+      const tailFrames = Math.round(fps * TAIL_SECONDS);
+      log(`入力: ${W}x${H} ${fps}fps ${info.duration.toFixed(1)}秒 音声:${info.audio ? 'あり' : 'なし'}` +
+        (info.rotation ? ` 回転:${info.rotation}度` : ''));
+      if (info.duration > 180) {
+        log('注意: 3分超の動画はメモリ不足・長時間処理の可能性があります。短い動画推奨です。');
+      }
+
+      // 宣言カード（ウォーターマーク埋め込み済みrgb24）
+      const cardImg = await drawCard(W, H, creator, platform, qrUrl, hex);
+      const cardCompat = embedFrame(cardImg.data, W, H, bits, strength, PERM_TABLES).compat;
+      const cardRaw = rgbaToRgb24(cardImg.data, W, H);
+      log(cardCompat ? 'ウォーターマーク割当: Python版互換'
+        : '注意: この解像度はテーブル外のためPython版復号と非互換（Web版同士は可）');
+
+      const perChunk = framesPerChunk(W, H);
+      const chunks = planChunks(totalFrames, perChunk);
+      log(`処理計画: 全${totalFrames}フレーム / ${chunks.length}チャンク（1チャンク最大${perChunk}フレーム）` +
+        ` + 冒頭カード${HEAD_FRAMES}f + 最後カード${tailFrames}f`);
+      let doneFrames = 0, actualFrames = 0;
+
+      for (let ci = 0; ci < chunks.length; ci++) {
+        if (cancelled) throw new Error('キャンセルされました');
+        const ch = chunks[ci];
+        setProgress(5 + 85 * doneFrames / totalFrames,
+          `フレーム処理中 ${doneFrames}/${totalFrames}（チャンク ${ci + 1}/${chunks.length}）`);
+        await execChecked(
+          extractArgs(input, ch.startFrame / fps, ch.frames, fps, W, H, 'chunk.raw'),
+          `チャンク${ci + 1}のフレーム抽出`);
+        const raw = await ffmpeg.readFile('chunk.raw');
+        await ffmpeg.deleteFile('chunk.raw').catch(() => {});
+        const frameBytes = W * H * 3;
+        const got = Math.floor(raw.length / frameBytes);
+        if (got === 0) throw new Error(`チャンク${ci + 1}でフレームを取得できませんでした`);
+        for (let i = 0; i < got; i++) {
+          embedRgb24Frame(raw, i * frameBytes, W, H, bits, strength, PERM_TABLES, embedFrame);
+        }
+        // 冒頭/最後カードを前後チャンクへ連結
+        const head = ci === 0 ? HEAD_FRAMES : 0;
+        const tail = ci === chunks.length - 1 ? tailFrames : 0;
+        const segRaw = new Uint8Array((head + got + tail) * frameBytes);
+        for (let i = 0; i < head; i++) segRaw.set(cardRaw, i * frameBytes);
+        segRaw.set(raw.subarray(0, got * frameBytes), head * frameBytes);
+        for (let i = 0; i < tail; i++) {
+          segRaw.set(cardRaw, (head + got + i) * frameBytes);
+        }
+        await ffmpeg.writeFile('seg.raw', segRaw);
+        const segName = `seg${String(ci).padStart(4, '0')}.mp4`;
+        await execChecked(encodeSegmentArgs('seg.raw', W, H, fps, segName),
+          `チャンク${ci + 1}のエンコード`);
+        await ffmpeg.deleteFile('seg.raw').catch(() => {});
+        segNames.push(segName);
+        doneFrames += ch.frames; actualFrames += got;
+      }
+
+      setProgress(92, '結合・音声合成・メタデータ付与中');
+      const list = segNames.map(n => `file '${n}'`).join('\n') + '\n';
+      await ffmpeg.writeFile('list.txt', new TextEncoder().encode(list));
+      const totalSec = (HEAD_FRAMES + actualFrames + tailFrames) / fps;
+      const decl = declarationText(creator, platform, hex, qrUrl);
+      await execChecked(
+        finalArgs('list.txt', input, info.audio, HEAD_FRAMES, fps, totalSec, decl, 'output.mp4'),
+        '最終結合');
+      const data = await ffmpeg.readFile('output.mp4');
+      const blob = new Blob([data.buffer], { type: 'video/mp4' });
+      const a = $('dl');
+      a.href = URL.createObjectURL(blob);
+      a.download = f.name.replace(/\.[^.]+$/, '') + '_protected.mp4';
+      a.style.display = 'inline';
+      a.textContent = `ダウンロード（${(blob.size / 1048576).toFixed(1)}MB MP4）`;
+      setProgress(100, '完了');
+      log(`完了: ${actualFrames}フレーム + カード${HEAD_FRAMES + tailFrames}f -> MP4 ` +
+        `${totalSec.toFixed(1)}秒。説明文/固定コメント用テンプレも併用してください。`);
+      // 後片付け（次回処理のメモリ確保）
+      for (const n of [...segNames, 'list.txt', 'output.mp4', input]) {
+        await ffmpeg.deleteFile(n).catch(() => {});
+      }
+    } catch (e) {
+      setProgress(0, 'エラー');
+      log('エラー: ' + (e && e.message ? e.message : e));
+      if (/memory|abort|out of bounds/i.test(String(e && e.message))) {
+        log('メモリ不足の可能性があります。短い・低解像度の動画で試すか、Canvas版/Python版を使ってください。');
+      }
+    } finally {
+      $('run').disabled = false; $('cancel').disabled = true;
+    }
+  }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    $('run').onclick = run;
+    $('cancel').onclick = () => {
+      cancelled = true;
+      if (ffmpeg) { try { ffmpeg.terminate(); } catch (e) {} ffmpeg = null; }
+      log('キャンセルしました（次回実行時にコアを再読込します）');
+      setProgress(0, 'キャンセル');
+      $('run').disabled = false; $('cancel').disabled = true;
+    };
+  });
+}
