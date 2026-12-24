@@ -17,4 +17,4 @@ Related terms:
 - Touhou Project derivative works guideline: https://touhou-project.news/guideline/
 - TikTok Terms of Service (effective 2027-01-14, section 4.8): https://www.tiktok.com/legal/page/row/terms-of-service/ja
 
-Declaration page: https://pages.ykr3.net/tiktok_unuse.html
+Declaration page: https://kamekichi110.github.io/tiktok_unuse/tiktok_unuse.html
