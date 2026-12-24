@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Linux等からもコンパイル確認できるようにする（実行はWindowsのみ） -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+
+    <AssemblyName>FrameProtect</AssemblyName>
+    <RootNamespace>FrameProtect.Windows</RootNamespace>
+    <Version>0.2.0</Version>
+    <Product>FrameProtect</Product>
+    <Description>AI学習禁止の宣言カード＋不可視ウォーターマークを動画に付けるツール（Windows / .NET版）</Description>
+
+    <!-- 単一exe publish の既定。framework-dependent / self-contained は
+         Properties/PublishProfiles のプロファイル、またはコマンドラインで切替。 -->
+    <PublishSingleFile>true</PublishSingleFile>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- QRコード生成（MIT）。宣言カード用。 -->
+    <PackageReference Include="QRCoder" Version="1.6.0" />
+  </ItemGroup>
+
+  <!-- 同梱ffmpeg: vendor/ffmpeg/ に ffmpeg.exe / ffprobe.exe / LICENSE 等を置くと
+       publish 出力の ffmpeg/ へコピーされる（ライセンス表記は README 参照）。
+       置かない場合は利用者PCの PATH 上の ffmpeg を使う。 -->
+  <ItemGroup>
+    <Content Include="vendor\ffmpeg\**\*"
+             Condition="Exists('vendor\ffmpeg')"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest"
+             Link="ffmpeg\%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>
