@@ -1,0 +1,5 @@
+numpy>=1.26
+Pillow>=10.0
+# QR生成 segno は同梱（segno/ + LICENSE-segno）
+# GUIのドラッグ＆ドロップ用（任意。無くてもボタン／exeへのドロップで動く）
+tkinterdnd2>=0.3; sys_platform == "win32"
