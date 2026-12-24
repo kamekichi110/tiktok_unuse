@@ -1,0 +1,96 @@
+name: Build FrameProtect Windows (.NET)
+
+# 使い方:
+#   - 手動実行（Actionsタブ > Build FrameProtect Windows (.NET) > Run workflow）
+#     → self-contained / framework-dependent 両方の単一exeが Artifacts に出る
+#   - タグ vX.Y.Z を push → 自動ビルドして GitHub Releases にZIPを添付
+# ffmpeg同梱のライセンス方針は windows/README.md 参照。
+# 同梱する場合は FFMPEG_URL を日付付きビルドに固定すること（再現性・GPL対応）。
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write  # Releases への添付に必要
+
+jobs:
+  build-windows-dotnet:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: windows/FrameProtect.Windows
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      # 同梱ffmpeg（任意）。使わない場合はこのステップを削除し、
+      # 利用者PCの PATH 上の ffmpeg を使う形になる。
+      - name: Fetch bundled ffmpeg (GPL build)
+        shell: pwsh
+        env:
+          # リリース時は日付付きURLに固定すること
+          FFMPEG_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip
+        run: |
+          Invoke-WebRequest $env:FFMPEG_URL -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-extract
+          New-Item -ItemType Directory -Force vendor\ffmpeg | Out-Null
+          $bin = Get-ChildItem ffmpeg-extract -Recurse -Directory -Filter bin | Select-Object -First 1
+          Copy-Item "$($bin.FullName)\ffmpeg.exe","$($bin.FullName)\ffprobe.exe" vendor\ffmpeg\
+          Get-ChildItem ffmpeg-extract -Recurse -File -Include LICENSE*,COPYING* |
+            ForEach-Object { Copy-Item $_.FullName vendor\ffmpeg\ }
+          $hash = (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash
+          @(
+            "source: $env:FFMPEG_URL"
+            "sha256: $hash"
+            "license: GPL v3 (libx264等を含むGPLビルド)"
+            "corresponding source: https://ffmpeg.org/download.html / https://github.com/BtbN/FFmpeg-Builds"
+          ) | Set-Content vendor\ffmpeg\FFMPEG-BUILD-INFO.txt
+
+      - name: Publish self-contained (single exe)
+        run: dotnet publish -c Release -p:PublishProfile=self-contained
+
+      - name: Publish framework-dependent (single exe)
+        run: dotnet publish -c Release -p:PublishProfile=framework-dependent
+
+      - name: Smoke test (selftest + CLI protect/decode)
+        shell: pwsh
+        run: |
+          $exe = "bin\Release\net8.0-windows\publish\self-contained\FrameProtect.exe"
+          & $exe --selftest
+          if ($LASTEXITCODE -ne 0) { throw "selftest failed" }
+          $ff = "bin\Release\net8.0-windows\publish\self-contained\ffmpeg\ffmpeg.exe"
+          & $ff -y -v error -f lavfi -i testsrc2=size=1920x1080:rate=30:duration=2 `
+                -f lavfi -i sine=frequency=440:duration=2 -shortest `
+                -c:v libx264 -pix_fmt yuv420p -c:a aac smoke_in.mp4
+          & $exe smoke_in.mp4 smoke_out.mp4 --creator ci --platform tiktok
+          if ($LASTEXITCODE -ne 0) { throw "CLI protect failed" }
+          if (-not (Test-Path smoke_out.mp4)) { throw "smoke_out.mp4 not created" }
+          & $ff -y -v error -ss 1.5 -i smoke_out.mp4 -frames:v 1 smoke_frame.png
+          & $exe --decode smoke_frame.png --creator ci --platform tiktok
+          if ($LASTEXITCODE -ne 0) { throw "CLI decode failed" }
+
+      - name: Package ZIPs
+        shell: pwsh
+        run: |
+          foreach ($p in @("self-contained","framework-dependent")) {
+            $name = "FrameProtect-windows-dotnet-$p-${{ github.ref_name }}.zip"
+            Compress-Archive -Path "bin\Release\net8.0-windows\publish\$p\*" -DestinationPath $name
+          }
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: FrameProtect-windows-dotnet
+          path: windows/FrameProtect.Windows/FrameProtect-windows-dotnet-*.zip
+
+      - name: Attach to GitHub Release (tag push only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: windows/FrameProtect.Windows/FrameProtect-windows-dotnet-*.zip
+          generate_release_notes: true
