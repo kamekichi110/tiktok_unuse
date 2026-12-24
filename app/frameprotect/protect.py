@@ -150,6 +150,10 @@ def main():
         ap.error("input と output が必要です（復号は --decode）")
 
     info = probe(a.input); W, H, fps = info["width"], info["height"], info.get("fps", 30.0)
+    # 出力仕様: 720p（短辺720、アスペクト維持）/ 30fps・60fpsのみ
+    scale = min(1.0, 720 / min(W, H))  # 小さい動画は拡大しない
+    W = max(2, int(round(W * scale)) // 2 * 2); H = max(2, int(round(H * scale)) // 2 * 2)
+    fps = 60.0 if fps > 30 else 30.0
     head = 0 if a.no_card else a.head_frames
     tail = 0 if a.no_card else int(round(fps * a.tail_seconds))
     total = info.get("duration", 0) + (head + tail) / fps
@@ -157,6 +161,7 @@ def main():
             f"Creator: {a.creator} Platform: {a.platform} ID: {id_hex(a.creator, a.platform)} {a.qr_url}")
 
     dec_p = subprocess.Popen([_tool("ffmpeg"), "-v", "error", "-i", a.input,
+                              "-vf", f"scale={W}:{H},fps={fps:g}",
                               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE, **_NO_WINDOW)
     enc_cmd = [_tool("ffmpeg"), "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
                "-s", f"{W}x{H}", "-r", str(fps), "-i", "-", "-i", a.input,
@@ -164,7 +169,7 @@ def main():
     if info["audio"]:
         delay_ms = int(head / fps * 1000)
         enc_cmd += ["-map", "1:a", "-af", f"adelay={delay_ms}:all=1,apad"]
-    enc_cmd += ["-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac",
+    enc_cmd += ["-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
                 "-metadata", f"title={decl}", "-metadata", f"comment={decl}",
                 "-metadata", f"description={decl}", "-metadata", "ai_training=prohibited",
                 "-movflags", "+use_metadata_tags", "-t", f"{total:.3f}", a.output]

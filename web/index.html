@@ -21,7 +21,7 @@
 <body>
 <h1>FrameProtect Web（試作）</h1>
 <p>動画を<strong>アップロードせず</strong>ブラウザ内で処理し、不可視ウォーターマーク（カナリアID）と
-宣言カード（冒頭3フレーム相当＋最後1秒）を付けます。出力はWebM形式です。
+宣言カード（冒頭3フレーム相当＋最後1秒）を付けます。出力はWebM形式です（SafariではMP4になる場合があります）。
 MP4で出力したい場合は<a href="ffmpeg.html">ffmpeg.wasm版（初回約31MBダウンロード）</a>を使ってください。</p>
 <p class="warn">これはAI学習を技術的に止めるものではありません。宣言・来歴証明・選別フィルターへの
 意思表示を組み合わせた多層防御です。処理は実時間再生方式のため、動画の長さだけ時間がかかります。</p>
@@ -40,6 +40,7 @@ MP4で出力したい場合は<a href="ffmpeg.html">ffmpeg.wasm版（初回約31
 <a id="dl" style="display:none">ダウンロード</a>
 <div><canvas id="cv"></canvas></div>
 <video id="vid" style="display:none" playsinline></video>
+<div id="audiowarn" class="warn" style="display:none"></div>
 <pre id="log"></pre>
 
 <script>
@@ -66,26 +67,101 @@ async function drawCard(ctx,W,H,creator,platform,qrUrl,hex){
   line(qrUrl,size,H*0.045,'#a0c8ff');
   line(`Creator: ${creator}  /  ${platform}  /  ID: ${hex}`,Math.max(13,W/30),H*0.04,'#b4b4be');
 }
+
+// --- Safari系の音声欠落対策 ---
+// Safari/iOS Safariは HTMLMediaElement.captureStream 非対応（動画要素から
+// 音声トラックが取れない）ため、そのままでは無音出力になる。
+// 代替として WebAudio (createMediaElementSource -> MediaStreamDestination)
+// で音声を分岐して録画ストリームへ合成する。またSafariのMediaRecorderは
+// WebM非対応でMP4(H.264+AAC)が中心のため、MIME候補も両対応にする。
+const isSafariLike=/Safari/i.test(navigator.userAgent)&&!/Chrome|Chromium|Edg/i.test(navigator.userAgent)
+  ||/CriOS|FxiOS/i.test(navigator.userAgent); // iOS上の他ブラウザも中身はWebKit
+function sourceHasAudio(vid){
+  if(vid.audioTracks&&vid.audioTracks.length>0) return true;
+  if(typeof vid.webkitAudioDecodedByteCount==='number') return vid.webkitAudioDecodedByteCount>0;
+  if(vid.mozHasAudio) return true;
+  return null; // 不明
+}
+function showAudioWarn(msg){
+  const el=$('audiowarn'); el.textContent=msg; el.style.display='block'; log(msg);
+}
+async function attachAudioTrack(vid,stream){
+  // 1) captureStream（Chrome/Firefox等）
+  try{
+    const vs=vid.captureStream?vid.captureStream():(vid.mozCaptureStream?vid.mozCaptureStream():null);
+    const tracks=vs?vs.getAudioTracks():[];
+    if(tracks.length){ tracks.forEach(t=>stream.addTrack(t)); return 'captureStream'; }
+  }catch(e){ log('captureStreamで音声取得失敗: '+e.message); }
+  // 2) WebAudio経由（Safari系の代替）
+  try{
+    const AC=window.AudioContext||window.webkitAudioContext;
+    if(!AC) return null;
+    if(!vid._fpAudioCtx){
+      vid._fpAudioCtx=new AC();
+      vid._fpSource=vid._fpAudioCtx.createMediaElementSource(vid);
+    }
+    const actx=vid._fpAudioCtx;
+    if(actx.state==='suspended') await actx.resume();
+    const dest=actx.createMediaStreamDestination();
+    const gain=actx.createGain(); gain.gain.value=0; // スピーカーへは出さない
+    vid._fpSource.connect(dest);
+    vid._fpSource.connect(gain); gain.connect(actx.destination);
+    const tracks=dest.stream.getAudioTracks();
+    if(tracks.length){
+      tracks.forEach(t=>stream.addTrack(t));
+      vid._fpCleanup=()=>{ try{vid._fpSource.disconnect(dest);}catch(e){}
+        try{vid._fpSource.disconnect(gain);}catch(e){} };
+      return 'WebAudio';
+    }
+  }catch(e){ log('WebAudio経由の音声取得失敗: '+e.message); }
+  return null;
+}
 $('run').onclick=async()=>{
   const f=$('file').files[0]; if(!f){log('動画ファイルを選んでください');return;}
   const creator=$('creator').value||'creator', platform=$('platform').value||'tiktok';
   const strength=$('strength').value, qrUrl=$('qrurl').value||DEFAULT_QR_URL;
   const {bits,hex}=await bitsOf(creator,platform);
   log(`カナリアID: ${hex} (creator=${creator} platform=${platform})`);
-  const vid=$('vid'); vid.src=URL.createObjectURL(f); vid.muted=true;
+  const vid=$('vid'); vid.src=URL.createObjectURL(f);
+  // muted=trueだとWebAudio経由でも無音になる場合があるため、音声取得時は
+  // mutedを外し、スピーカー出力はgain=0で止める（attachAudioTrack内）。
+  vid.muted=false; vid.volume=1;
+  $('audiowarn').style.display='none';
   await new Promise((res,rej)=>{vid.onloadedmetadata=res;vid.onerror=rej;});
-  const W=vid.videoWidth,H=vid.videoHeight,cv=$('cv'); cv.width=W;cv.height=H;
+  // 出力仕様: 720p（短辺720、縮小のみ・無拡大）/ 30fps
+  const scale720=Math.min(1,720/Math.min(vid.videoWidth,vid.videoHeight));
+  const W=Math.max(2,Math.round(vid.videoWidth*scale720)&~1);
+  const H=Math.max(2,Math.round(vid.videoHeight*scale720)&~1);
+  const cv=$('cv'); cv.width=W;cv.height=H;
   const ctx=cv.getContext('2d',{willReadFrequently:true});
-  log(`入力: ${W}x${H} ${vid.duration.toFixed(1)}秒`);
+  log(`入力: ${vid.videoWidth}x${vid.videoHeight} ${vid.duration.toFixed(1)}秒 -> 出力 ${W}x${H} 30fps`+
+    (isSafariLike?'（Safari系ブラウザを検出: 音声はWebAudio経由を試行します）':''));
+  if(!cv.captureStream){ log('canvas.captureStream未対応ブラウザです。ffmpeg.wasm版を使ってください。'); return; }
   const stream=cv.captureStream(30);
-  // 音声: captureStream対応ブラウザでは元動画の音声トラックを合成（失敗時は無音）
-  try{ const vs=vid.captureStream?vid.captureStream():null;
-    if(vs) vs.getAudioTracks().forEach(t=>stream.addTrack(t));
-  }catch(e){ log('音声トラック取得失敗（無音で出力）'); }
-  const mime=['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm']
-    .find(m=>window.MediaRecorder&&MediaRecorder.isTypeSupported(m));
-  if(!mime){log('MediaRecorder未対応ブラウザです（Chrome/Edge/Firefox推奨）');return;}
-  const rec=new MediaRecorder(stream,{mimeType:mime,videoBitsPerSecond:8000000});
+  const audioVia=await attachAudioTrack(vid,stream);
+  const hasAudioTrack=stream.getAudioTracks().length>0;
+  if(hasAudioTrack) log(`音声トラック合成: ${audioVia}経由`);
+  else{
+    const srcAudio=sourceHasAudio(vid);
+    showAudioWarn('⚠️ 音声トラックを取得できませんでした。このままでは無音で出力されます。'+
+      (isSafariLike?'Safari系ではCanvas版の音声取得が不安定なため、':'')+
+      '音声が必要な場合はffmpeg.wasm版（MP4出力）を使ってください。');
+    if(srcAudio!==false&&!confirm('音声なし（無音）で処理を続けますか？\nキャンセルしてffmpeg.wasm版を使うことを推奨します。')){
+      if(vid._fpCleanup) vid._fpCleanup();
+      return;
+    }
+  }
+  // SafariのMediaRecorderはWebM非対応・MP4(H.264+AAC)中心。候補を両対応にする。
+  const mimeCandidates=isSafariLike
+    ? ['video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm']
+    : ['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm',
+       'video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/mp4'];
+  const mime=mimeCandidates.find(m=>window.MediaRecorder&&MediaRecorder.isTypeSupported(m));
+  if(!mime){log('MediaRecorder未対応ブラウザです。ffmpeg.wasm版を使ってください。');return;}
+  const isMp4=mime.startsWith('video/mp4');
+  log(`録画形式: ${mime}${hasAudioTrack?'':'（音声トラックなし）'}`);
+  const rec=new MediaRecorder(stream,{mimeType:mime,videoBitsPerSecond:8000000,
+    audioBitsPerSecond:128000});
   const chunks=[]; rec.ondataavailable=e=>chunks.push(e.data);
   const done=new Promise(r=>rec.onstop=r);
   const card=document.createElement('canvas'); card.width=W;card.height=H;
@@ -113,12 +189,17 @@ $('run').onclick=async()=>{
   });
   ctx.drawImage(card,0,0); await sleep(1000);          // 最後1秒カード
   rec.stop(); await done;
+  if(vid._fpCleanup) vid._fpCleanup();
   log(`処理フレーム: ${frames} 互換: ${compat}`);
-  const blob=new Blob(chunks,{type:'video/webm'});
+  const ext=isMp4?'mp4':'webm';
+  const blob=new Blob(chunks,{type:mime.split(';')[0]});
   const a=$('dl'); a.href=URL.createObjectURL(blob);
-  a.download=f.name.replace(/\.[^.]+$/,'')+'_protected.webm';
-  a.style.display='inline'; a.textContent='ダウンロード（'+(blob.size/1048576).toFixed(1)+'MB WebM）';
-  log('完了。TikTok等へはWebMのまま投稿できない場合があります。その場合はPython版/Windows版でMP4化してください。');
+  a.download=f.name.replace(/\.[^.]+$/,'')+'_protected.'+ext;
+  a.style.display='inline';
+  a.textContent='ダウンロード（'+(blob.size/1048576).toFixed(1)+'MB '+ext.toUpperCase()+
+    (hasAudioTrack?'':'・⚠️無音')+'）';
+  if(!hasAudioTrack) showAudioWarn('⚠️ 出力は無音です（音声トラックを取得できませんでした）。音声が必要な場合はffmpeg.wasm版で処理し直してください。');
+  log('完了。'+(isMp4?'MP4で出力しました。':'TikTok等へはWebMのまま投稿できない場合があります。その場合はffmpeg.wasm版/Python版/Windows版でMP4化してください。'));
 };
 </script>
 </body>
