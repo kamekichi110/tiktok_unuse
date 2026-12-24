@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.mp4
+# Windowsビルド生成物（ffmpegバイナリはリポジトリに入れない）
+app/frameprotect/vendor/
+app/frameprotect/dist/
+app/frameprotect/build/
+app/frameprotect/.venv-build/
