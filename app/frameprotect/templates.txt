@@ -1,0 +1,27 @@
+FrameProtect 宣言文テンプレート（説明欄・固定コメント用）
+※ [ ] の部分を自分の情報に置き換えてください。転載・改変OK。
+
+■ 説明欄用（通常版）
+この動画のデータ（映像・音声・画像）は、AIの学習・生成モデルのトレーニングに
+利用することを禁止します。
+Do not use this video (including its audio and images) for AI training.
+宣言ページ: https://kamekichi110.github.io/tiktok_unuse/tiktok_unuse.html
+Creator: [あなたの名前] / ID: [protect.py実行時に表示されるカナリアID]
+
+■ 説明欄用（短文版）
+AI学習利用禁止 / Do not use for AI training: https://kamekichi110.github.io/tiktok_unuse/tiktok_unuse.html
+
+■ 固定コメント用
+この動画はAI学習への利用を禁止しています。素材の利用規約については
+宣言ページをご確認ください → https://kamekichi110.github.io/tiktok_unuse/tiktok_unuse.html
+
+■ 英語圏向け
+This video and its audio/images must not be used for training AI or
+generative models. See: https://kamekichi110.github.io/tiktok_unuse/tiktok_unuse.html
+
+■ 移行告知（TikTokから他プラットフォームへ移る場合）
+【お知らせ】
+TikTokの規約変更（2027年1月14日発効）で、投稿動画がAI学習を含む
+取消不能ライセンスの対象になるため、こちらのアカウントでの投稿を終了します。
+今後は○○（YouTube／ニコニコ等）で活動します: [URL]
+今まで見てくれてありがとうございました。移行先でもよろしくお願いします。
